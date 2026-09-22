@@ -7,7 +7,7 @@ import AppKit
 /// same copy as the old plain-text tooltip) plus an optional table of live
 /// metric readings (only present in sparkline/bar appearance modes, where
 /// the menu bar itself no longer prints the number).
-struct StatusItemHoverContent {
+struct StatusItemHoverContent: Equatable {
     let symbolName: String
     let headline: String
     let rows: [MenuBarRenderer.HoverMetricRow]
@@ -33,7 +33,21 @@ final class StatusItemHoverPanel {
     private let headerIcon: NSImageView
     private let headerLabel: NSTextField
     private let separator: NSBox
-    private let rowsGrid: NSGridView
+    private let rowsStack: NSStackView
+
+    // `show(near:content:)` is called on every hover-poll tick (every 0.15s)
+    // and every monitor refresh, almost always with identical content — the
+    // values only actually change on the ~2s monitor cadence. Rebuilding
+    // `rowsGrid` from scratch and re-measuring `container.fittingSize` on
+    // every tick let Auto Layout settle on a slightly different width from
+    // one tick to the next (freshly-inserted views vs. a fully-settled
+    // pass), which — combined with the right-edge screen clamp below —
+    // made the value column visibly alternate position several times a
+    // second. Caching the last-applied content and its measured size and
+    // skipping the rebuild/re-measure when nothing changed removes that
+    // jitter entirely.
+    private var lastAppliedContent: StatusItemHoverContent?
+    private var lastContentSize: NSSize = .zero
 
     init() {
         let headerIcon = NSImageView()
@@ -57,16 +71,22 @@ final class StatusItemHoverPanel {
         separator.boxType = .separator
         self.separator = separator
 
-        // Column widths size to their widest cell automatically, which is
-        // what gives the symbol/label/value columns their alignment across
-        // rows — no manual width bookkeeping needed as rows come and go.
-        let rowsGrid = NSGridView(numberOfColumns: 3, rows: 0)
-        rowsGrid.columnSpacing = 6
-        rowsGrid.rowSpacing = 3
-        rowsGrid.column(at: 2).xPlacement = .trailing
-        self.rowsGrid = rowsGrid
+        // Each row is its own tight icon+label+value stack rather than a
+        // shared grid column. A grid's column width is the widest cell
+        // across every row, so the Net row's value (whose length changes
+        // with throughput, e.g. "↓12K ↑301K" vs "↓658K ↑301K") kept
+        // resizing the value column out from under the other rows — moving
+        // their values even though those rows' own content never changed.
+        // Per-row stacks make each row's layout depend only on its own
+        // content, so the value sits immediately after its label and stays
+        // there regardless of what any other row is doing.
+        let rowsStack = NSStackView()
+        rowsStack.orientation = .vertical
+        rowsStack.alignment = .leading
+        rowsStack.spacing = 3
+        self.rowsStack = rowsStack
 
-        let stack = NSStackView(views: [headerStack, separator, rowsGrid])
+        let stack = NSStackView(views: [headerStack, separator, rowsStack])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 6
@@ -120,10 +140,17 @@ final class StatusItemHoverPanel {
     /// onto screen instead.
     func show(near buttonScreenFrame: NSRect, content: StatusItemHoverContent) {
         guard !content.isEmpty else { return }
-        apply(content)
-        container.layoutSubtreeIfNeeded()
-        let fittingSize = container.fittingSize
-        let contentSize = NSSize(width: fittingSize.width + 24, height: fittingSize.height + 18)
+        let contentSize: NSSize
+        if content == lastAppliedContent {
+            contentSize = lastContentSize
+        } else {
+            apply(content)
+            container.layoutSubtreeIfNeeded()
+            let fittingSize = container.fittingSize
+            contentSize = NSSize(width: fittingSize.width + 24, height: fittingSize.height + 18)
+            lastAppliedContent = content
+            lastContentSize = contentSize
+        }
         var x = buttonScreenFrame.minX
         var y = buttonScreenFrame.minY - contentSize.height - 4
         if let screenFrame = (NSScreen.screens.first { $0.frame.contains(buttonScreenFrame.origin) }
@@ -148,22 +175,24 @@ final class StatusItemHoverPanel {
             .withSymbolConfiguration(headerConfiguration)
         headerLabel.stringValue = content.headline
 
-        // NSGridView.removeRow(at:) drops the row's layout slot but does NOT
-        // detach its cells' content views from the grid's subviews — left
-        // alone, those views stay frozen at their last-computed frame while
-        // the new rows below get laid out over the same space, showing as
-        // ghosted double-exposed text.
-        while rowsGrid.numberOfRows > 0 {
-            let row = rowsGrid.row(at: 0)
-            for index in 0..<row.numberOfCells {
-                row.cell(at: index).contentView?.removeFromSuperview()
-            }
-            rowsGrid.removeRow(at: 0)
+        for rowView in rowsStack.arrangedSubviews {
+            rowsStack.removeArrangedSubview(rowView)
+            rowView.removeFromSuperview()
         }
         separator.isHidden = content.rows.isEmpty
 
         let rowIconConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .regular)
             .applying(NSImage.SymbolConfiguration(paletteColors: [.secondaryLabelColor]))
+        let labelFont = NSFont.systemFont(ofSize: 11, weight: .regular)
+        // Fixed to the widest of this row set's labels (a short, constant
+        // vocabulary — "CPU"/"GPU"/"RAM"/"Net"/"DSK" — that never changes
+        // between ticks) so every value starts at the same x position and
+        // the rows read as a tidy column instead of a ragged one. Unlike
+        // the old grid column, this width is never driven by the *value*
+        // text, so a changing network reading can't perturb it.
+        let labelWidth = content.rows
+            .map { ($0.label as NSString).size(withAttributes: [.font: labelFont]).width }
+            .max().map { ceil($0) } ?? 0
         for row in content.rows {
             let icon = NSImageView()
             icon.image = NSImage(systemSymbolName: row.symbolName, accessibilityDescription: nil)?
@@ -173,17 +202,21 @@ final class StatusItemHoverPanel {
             icon.heightAnchor.constraint(equalToConstant: 12).isActive = true
 
             let label = NSTextField(labelWithString: row.label)
-            label.font = .systemFont(ofSize: 11, weight: .regular)
+            label.font = labelFont
             label.textColor = .secondaryLabelColor
+            label.translatesAutoresizingMaskIntoConstraints = false
+            label.widthAnchor.constraint(equalToConstant: labelWidth).isActive = true
 
-            // Tabular digits so a live-updating value doesn't jitter width
-            // (and shift the value column) on every refresh tick.
             let value = NSTextField(labelWithString: row.value)
             value.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
             value.textColor = .labelColor
-            value.alignment = .right
 
-            rowsGrid.addRow(with: [icon, label, value])
+            let rowView = NSStackView(views: [icon, label, value])
+            rowView.orientation = .horizontal
+            rowView.alignment = .centerY
+            rowView.spacing = 6
+            rowView.setCustomSpacing(10, after: label)
+            rowsStack.addArrangedSubview(rowView)
         }
     }
 }

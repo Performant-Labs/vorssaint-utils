@@ -869,7 +869,7 @@ enum MenuBarRenderer {
     /// value. Kept as a struct (not a pre-joined string) so the custom
     /// `StatusItemHoverPanel` can lay these out as an aligned symbol/label/
     /// value table instead of a run-on dot-separated line.
-    struct HoverMetricRow {
+    struct HoverMetricRow: Equatable {
         let symbolName: String
         let label: String
         let value: String
